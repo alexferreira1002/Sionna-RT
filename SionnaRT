@@ -1,4 +1,6 @@
 import os
+import subprocess
+
 gpu_num = 0
 os.environ["CUDA_VISIBLE_DEVICES"] = f"{gpu_num}"
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
@@ -6,7 +8,7 @@ os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
 try: # detecta se o notebook roda no Colab
     import google.colab
     colab_compat = True # desativar visualização
-except:
+except ImportError:
     colab_compat = False
 resolution = [480,320] # aumento para maior qualidade de renderizações
 
@@ -20,8 +22,7 @@ try:
     import sionna
 except ImportError as e:
     # Instale o Sionna se o pacote ainda não estiver instalado
-    import os
-    os.system("pip install sionna")
+    subprocess.check_call(["pip", "install", "sionna==0.18.0"])
     import sionna
 
 # Configure o notebook para usar apenas uma GPU e alocar apenas a quantidade de memória necessária
@@ -55,9 +56,11 @@ from sionna.ofdm import KBestDetector, LinearDetector
 from sionna.mimo import StreamManagement
 
 from google.colab import drive #Conecta google drive ao notebook
-drive.mount("/content/drive", force_remount=True)
+drive.mount("/content/drive")
 
-cd '/content/drive/MyDrive/Colab_Notebooks/simulacao'
+# Configure the simulation directory via this variable or the SIMULATION_DIR env var
+SIMULATION_DIR = os.environ.get("SIMULATION_DIR", "/content/drive/MyDrive/Colab_Notebooks/simulacao")
+cd '{SIMULATION_DIR}'
 
 # Carregar cena integrada
 scene = load_scene("ios2.xml")
