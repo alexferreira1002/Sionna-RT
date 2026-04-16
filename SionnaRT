@@ -1,4 +1,7 @@
 import os
+import warnings
+
+# Check for CUDA/GPU availability before configuring GPU settings
 gpu_num = 0
 os.environ["CUDA_VISIBLE_DEVICES"] = f"{gpu_num}"
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
@@ -28,12 +31,27 @@ except ImportError as e:
 # Para obter mais detalhes, consulte https://www.tensorflow.org/guide/gpu
 
 import tensorflow as tf
+
+# Check CUDA/GPU availability and provide graceful fallback
 gpus = tf.config.list_physical_devices('GPU')
 if gpus:
     try:
         tf.config.experimental.set_memory_growth(gpus[0], True)
+        print(f"GPU available: {gpus[0].name}. Using GPU for computation.")
     except RuntimeError as e:
         print(e)
+else:
+    warnings.warn(
+        "No CUDA-capable GPU detected. TensorFlow will fall back to CPU execution. "
+        "This may result in significantly slower performance for ray tracing and "
+        "link-level simulations. To use GPU acceleration, ensure that:\n"
+        "  1. A CUDA-compatible GPU is available\n"
+        "  2. The appropriate NVIDIA drivers are installed\n"
+        "  3. CUDA toolkit and cuDNN are properly configured\n"
+        "  4. tensorflow-gpu or compatible TensorFlow build is installed",
+        RuntimeWarning,
+        stacklevel=2
+    )
 
 tf.get_logger().setLevel('ERROR') # Evite avisos do TensorFlow
 
