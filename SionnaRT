@@ -6,7 +6,7 @@ os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
 try: # detecta se o notebook roda no Colab
     import google.colab
     colab_compat = True # desativar visualização
-except:
+except ImportError:
     colab_compat = False
 resolution = [480,320] # aumento para maior qualidade de renderizações
 
@@ -20,8 +20,9 @@ try:
     import sionna
 except ImportError as e:
     # Instale o Sionna se o pacote ainda não estiver instalado
-    import os
-    os.system("pip install sionna")
+    import subprocess
+    import sys
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "sionna"])
     import sionna
 
 # Configure o notebook para usar apenas uma GPU e alocar apenas a quantidade de memória necessária
