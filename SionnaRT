@@ -1,287 +1,491 @@
-import os
-gpu_num = 0
-os.environ["CUDA_VISIBLE_DEVICES"] = f"{gpu_num}"
-os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
+#!/usr/bin/env python3
+"""
+Sionna RT -- Ray Tracing for Wireless Channel Simulation
 
-try: # detecta se o notebook roda no Colab
-    import google.colab
-    colab_compat = True # desativar visualização
-except:
-    colab_compat = False
-resolution = [480,320] # aumento para maior qualidade de renderizações
+This script demonstrates Sionna RT 2.0 (PyTorch-based) for ray tracing
+simulations of wireless communication channels.
 
-# Permite sair da execução da célula no Jupyter
-class ExitCell(Exception):
-    def _render_traceback_(self):
-        pass
+Topics covered:
+  - Loading and rendering 3D scenes
+  - Configuring transmitters, receivers, and antenna arrays
+  - Computing propagation paths via ray tracing
+  - Extracting channel impulse responses (CIR) and frequency responses (CFR)
+  - Link-level simulation with 5G NR PUSCH
+  - Benchmarking ray tracing performance vs. reflection depth
 
-# Importa Sionna
+Requires: sionna-rt >= 2.0, PyTorch, Mitsuba 3
+"""
+
+# -----------------------------------------------------------
+# Cell 1: Environment setup and Sionna installation
+# -----------------------------------------------------------
+# Install Sionna RT if not already available.
+# Sionna 2.0+ is built on PyTorch and Mitsuba 3 (via Dr.Jit).
 try:
-    import sionna
-except ImportError as e:
-    # Instale o Sionna se o pacote ainda não estiver instalado
+    import sionna.rt
+except ImportError:
     import os
-    os.system("pip install sionna")
-    import sionna
+    os.system("pip install sionna-rt")
+    import sionna.rt
 
-# Configure o notebook para usar apenas uma GPU e alocar apenas a quantidade de memória necessária
-# Para obter mais detalhes, consulte https://www.tensorflow.org/guide/gpu
-
-import tensorflow as tf
-gpus = tf.config.list_physical_devices('GPU')
-if gpus:
-    try:
-        tf.config.experimental.set_memory_growth(gpus[0], True)
-    except RuntimeError as e:
-        print(e)
-
-tf.get_logger().setLevel('ERROR') # Evite avisos do TensorFlow
-
-tf.random.set_seed(1) # Definir semente aleatória global para reprodutibilidade
-
-%matplotlib inline
+# Core scientific computing imports
 import matplotlib.pyplot as plt
+import mitsuba as mi
 import numpy as np
+import torch
 import time
 
-# Importar componentes Siona RT
-from sionna.rt import load_scene, Transmitter, Receiver, PlanarArray, Camera
+# Sionna RT components for scene setup and ray tracing
+from sionna.rt import (
+    load_scene,        # Load a 3D scene (built-in or custom XML)
+    PlanarArray,       # Define planar antenna arrays
+    Transmitter,       # Place a transmitter in the scene
+    Receiver,          # Place a receiver in the scene
+    Camera,            # Define a camera viewpoint for rendering
+    PathSolver,        # Compute propagation paths between TX and RX
+    subcarrier_frequencies,  # Generate OFDM subcarrier frequency offsets
+)
 
-# Para simulações em nível de link
-from sionna.channel import cir_to_ofdm_channel, subcarrier_frequencies, OFDMChannel, ApplyOFDMChannel, CIRDataset
-from sionna.nr import PUSCHConfig, PUSCHTransmitter, PUSCHReceiver
-from sionna.utils import compute_ber, ebnodb2no, PlotBER
-from sionna.ofdm import KBestDetector, LinearDetector
-from sionna.mimo import StreamManagement
+# Sionna PHY components for link-level simulation
+from sionna.phy.channel import (
+    cir_to_ofdm_channel,   # Convert CIR to OFDM frequency-domain channel
+    ApplyOFDMChannel,      # Apply an OFDM channel model (with optional AWGN)
+)
+from sionna.phy.nr import (
+    PUSCHConfig,           # 5G NR PUSCH configuration
+    PUSCHTransmitter,      # 5G NR PUSCH transmitter chain
+    PUSCHReceiver,         # 5G NR PUSCH receiver chain
+)
+from sionna.phy.utils import (
+    compute_ber,           # Compute Bit Error Rate
+    ebnodb2no,             # Convert Eb/N0 (dB) to noise variance
+)
 
-from google.colab import drive #Conecta google drive ao notebook
-drive.mount("/content/drive", force_remount=True)
+# Display the active Mitsuba variant.
+# Sionna RT auto-selects the best variant for your hardware:
+#   - "cuda_ad_mono_polarized" on NVIDIA GPUs
+#   - "llvm_ad_mono_polarized" on CPU-only systems
+print(f"Mitsuba variant: {mi.variant()}")
 
-cd '/content/drive/MyDrive/Colab_Notebooks/simulacao'
+# Set a random seed for reproducibility across PyTorch operations
+torch.manual_seed(1)
 
-# Carregar cena integrada
-scene = load_scene("ios2.xml")
+# Toggle this flag: True = render to inline images (works everywhere),
+# False = use the interactive 3D preview widget (Jupyter only).
+no_preview = True
 
+# Resolution for rendered images [width, height]
+resolution = [480, 320]
 
-# Muitas vezes é conveniente escolher um ponto de vista na visualização 3D antes de renderizá-lo como uma imagem de alta qualidade.
-# Esta célula usa a câmera de “visualização” que corresponde ao ponto de vista da imagem de visualização atual.
-if not colab_compat:
-    scene.render(camera="preview", num_samples=1024);
+# -----------------------------------------------------------
+# Cell 2: Load a built-in scene
+# -----------------------------------------------------------
+# load_scene() accepts either a built-in scene identifier
+# (e.g., sionna.rt.scene.munich) or a path to a Mitsuba 3 XML file.
+# merge_shapes=True (default) merges objects sharing the same
+# radio material, which speeds up ray tracing significantly.
+import sionna.rt.scene as srt_scene
+
+scene = load_scene(srt_scene.munich)
+
+# -----------------------------------------------------------
+# Cell 3: Render the scene from the interactive preview camera
+# -----------------------------------------------------------
+# The "preview" camera mirrors the viewpoint of the interactive
+# 3D preview widget. This only works if a preview is currently open.
+if not no_preview:
+    scene.preview()  # Opens the interactive 3D widget (Jupyter only)
 else:
-    print("Function not available in Colab mode.")
+    print("Interactive preview disabled. Set no_preview = False in a Jupyter environment.")
 
+# -----------------------------------------------------------
+# Cell 4: Render the scene from a custom camera
+# -----------------------------------------------------------
+# Instead of the preview camera, we create a dedicated Camera
+# with an explicit 3D position and a look_at target point.
+# - position: camera location in world coordinates [x, y, z] (meters)
+# - look_at:  the point the camera faces toward
+my_cam = Camera(position=[-250, 250, 150], look_at=[-15, 30, 28])
 
-#Em vez da câmera de visualização, também é possível especificar câmeras dedicadas com diferentes posições e direções de observação.
+# Render the scene through this camera.
+# num_samples controls the quality of the ray-traced image (higher = less noise).
+scene.render(camera=my_cam, resolution=resolution, num_samples=512)
 
-# Crie uma nova câmera com configuração diferente
-my_cam = Camera("my_cam", position=[-250,250,150], look_at=[-15,30,28])
-scene.add(my_cam)
+# -----------------------------------------------------------
+# Cell 5: Configure antenna arrays and place TX/RX
+# -----------------------------------------------------------
 
-# Renderize a cena com nova camara
-scene.render("my_cam", resolution=resolution, num_samples=1024); # Aumente num_samples para aumentar a qualidade da imagem
+# --- Transmitter antenna array ---
+# PlanarArray defines a uniform planar array (UPA) of antenna elements.
+# - num_rows/num_cols: array dimensions (1x1 = single antenna)
+# - vertical/horizontal_spacing: element spacing in wavelengths (0.5λ is typical)
+# - pattern: radiation pattern per element ("tr38901" = 3GPP TR 38.901 model)
+# - polarization: "V" = vertical, "H" = horizontal, "cross" = dual-polarized
+scene.tx_array = PlanarArray(
+    num_rows=1,
+    num_cols=1,
+    vertical_spacing=0.5,
+    horizontal_spacing=0.5,
+    pattern="tr38901",
+    polarization="V"
+)
 
-# Configure o conjunto de antenas para todos os transmissores
-scene.tx_array = PlanarArray(num_rows=1,
-                             num_cols=1,
-                             vertical_spacing=0.5,
-                             horizontal_spacing=0.5,
-                             pattern="tr38901",
-                             polarization="V")
+# --- Receiver antenna array ---
+# Using a dipole pattern with cross-polarization (dual-pol) at the receiver.
+scene.rx_array = PlanarArray(
+    num_rows=1,
+    num_cols=1,
+    vertical_spacing=0.5,
+    horizontal_spacing=0.5,
+    pattern="dipole",
+    polarization="cross"
+)
 
-# Configure o conjunto de antenas para todos os receptores
-scene.rx_array = PlanarArray(num_rows=1,
-                             num_cols=1,
-                             vertical_spacing=0.5,
-                             horizontal_spacing=0.5,
-                             pattern="dipole",
-                             polarization="cross")
-#Criar transmissor
-tx = Transmitter(name="tx",
-                 position=[-47,-46,25])
-
-# Adiciona instância do transmissor à cena
+# --- Place a Transmitter ---
+# name: unique identifier within the scene
+# position: [x, y, z] in meters
+tx = Transmitter(name="tx", position=[-210, 73, 32])
 scene.add(tx)
 
-# Crie um receptor
-rx = Receiver(name="rx",
-              position=[4,42,21],
-              orientation=[0,0,0])
-
-# Adiciona instância do receptor à cena
+# --- Place a Receiver ---
+rx = Receiver(name="rx", position=[14, 32, 1.5])
 scene.add(rx)
 
-# Transmissor aponta para o receptor
+# Point the transmitter antenna boresight toward the receiver
 tx.look_at(rx)
 
-# Definir a frequência portadora da cena e atualizar implicitamente todos os
-# RadioMaterials que descreve as propriedades eletromagnéticas do objeto sempre
-# que ele interage com um raio. Esse comportamento pode depender da frequência e
-# o traçado de raio é feito para uma frequência específica.
+# --- Set the carrier frequency (Hz) ---
+# This implicitly updates all RadioMaterials whose electromagnetic
+# properties (permittivity, conductivity) depend on frequency.
+scene.frequency = 3.6e9  # 3.6 GHz (sub-6 GHz 5G band)
 
-# Em Hz; atualiza implicitamente RadioMaterials
-scene.frequency = 3.6e9
+print(f"TX position: {tx.position}")
+print(f"RX position: {rx.position}")
+# scene.frequency is a Dr.Jit Float; extract scalar with [0]
+print(f"Carrier frequency: {scene.frequency[0]/1e9:.1f} GHz")
 
-# Se definido como False, o traçado de raio será feito por elemento de antena
-# (mais lento para matrizes grandes)
-scene.synthetic_array = True
+# -----------------------------------------------------------
+# Cell 6: Compute propagation paths via ray tracing
+# -----------------------------------------------------------
+# PathSolver is the main ray tracing engine in Sionna RT 2.0.
+# Key parameters:
+#   max_depth:        maximum number of interactions (reflections, etc.)
+#   samples_per_src:  number of rays launched per source (more = fewer missed paths)
+#   synthetic_array:  if True, traces one ray per antenna and applies
+#                     array response analytically (much faster for large arrays)
+#   los/specular_reflection/diffraction/...: toggle interaction types
 
-# Rastreamento de raios e calculo dos caminhos de propagação entre todos os transmissores e receptores.
+# Create the solver (stateless — can be reused with different parameters)
+path_solver = PathSolver()
 
-# Calcular caminhos de propagação
-paths = scene.compute_paths(max_depth=5,
-                            num_samples=1e6)  # Número de raios disparados em direções definidas
-                                              # por uma esfera de Fibonacci, poucos raios podem  leva a caminhos perdidos
+# Run ray tracing
+paths = path_solver(
+    scene,
+    max_depth=5,              # Up to 5 bounces (reflections/refractions)
+    samples_per_src=int(1e6), # 1M rays per source for thorough coverage
+    synthetic_array=True,     # Fast mode: one ray per TX, array response applied analytically
+    los=True,                 # Include Line-of-Sight paths
+    specular_reflection=True, # Include specular (mirror-like) reflections
+    diffraction=False,        # Diffraction disabled by default (slower)
+)
 
+# paths.tau has shape [num_rx, num_tx, num_paths]
+print(f"Number of paths found: {paths.tau.shape[-1]}")
 
-# Visualizar caminhos na visualização 3D
-if colab_compat:
-    scene.render("my_cam", paths=paths, show_devices=True, show_paths=True, resolution=resolution);
-    raise ExitCell
-scene.preview(paths, show_devices=True, show_paths=True) # Use o mouse para focar nos caminhos visualizados
+# -----------------------------------------------------------
+# Cell 7: Visualize the computed propagation paths
+# -----------------------------------------------------------
+# Render the scene with paths overlaid. Paths are color-coded by type:
+#   - Green:  Line-of-Sight (LoS)
+#   - Blue:   Specular reflections
+#   - Red:    Diffractions
+#   - Orange: Diffuse reflections
+if no_preview:
+    scene.render(
+        camera=my_cam,
+        paths=paths,
+        show_devices=True,  # Show TX/RX markers
+        resolution=resolution
+    )
+else:
+    scene.preview(paths=paths, show_devices=True)
 
+# -----------------------------------------------------------
+# Cell 8: Inspect path properties (sources, targets, interactions)
+# -----------------------------------------------------------
+# The Paths object stores detailed information for each traced path.
 
-# Mostra as coordenadas dos pontos iniciais de todos os raios.
-# Coincidem com a localização dos transmissores.
-print("Source coordinates: ", paths.sources.numpy())
-print("Transmitter coordinates: ", list(scene.transmitters.values())[0].position.numpy())
+# Source positions should match the transmitter coordinates
+print("Source positions (TX):", paths.sources)
+print("TX position:          ", tx.position)
+print()
 
-# Mostra as coordenadas dos pontos finais de todos os raios.
-# Coincidem com a localização dos receptores.
-print("Target coordinates: ",paths.targets.numpy())
-print("Receiver coordinates: ",list(scene.receivers.values())[0].position.numpy())
+# Target positions should match the receiver coordinates
+print("Target positions (RX):", paths.targets)
+print("RX position:          ", rx.position)
+print()
 
-# Mostra os tipos de todos os caminhos:
-# 0 - LoS, 1 - Refletido, 2 - Difratado, 3 - Espalhado
-# Observe que a difração e a dispersão estão desativadas por padrão.
-print("Path types: ", paths.types.numpy())
+# Interaction types for each path, indexed by depth.
+# InteractionType enum:
+#   NONE = 0, SPECULAR = 1, DIFFUSE = 2, REFRACTION = 4, DIFFRACTION = 8
+# Shape: [max_depth, num_rx, num_tx, num_paths] (with synthetic_array=True)
+from sionna.rt import InteractionType
+print("Interaction types shape:", paths.interactions.shape)
+print("InteractionType.SPECULAR =", InteractionType.SPECULAR)
+print("InteractionType.NONE     =", InteractionType.NONE)
 
+# -----------------------------------------------------------
+# Cell 9: Extract channel impulse response (CIR)
+# -----------------------------------------------------------
+# Paths.cir() returns a tuple of two arrays:
+#   a   : complex baseband channel coefficients
+#         Shape: [num_rx, num_rx_ant, num_tx, num_tx_ant, num_paths, num_time_steps]
+#   tau : propagation delays (seconds)
+#         Shape: [num_rx, num_tx, num_paths]
+#
+# out_type="numpy" converts Dr.Jit tensors to NumPy arrays for easy plotting.
 
-# Parâmetros padrão no PUSCHConfig
-subcarrier_spacing = 15e3
-fft_size = 48
+a, tau = paths.cir(out_type="numpy")
 
-# Imprime a forma dos coeficientes do canal antes da aplicação dos deslocamentos Doppler
-# A última dimensão corresponde ao número de intervalos de tempo cujo padrão é um
-# pois não há mobilidade
-print("Shape of `a` before applying Doppler shifts: ", paths.a.shape)
+print(f"Shape of a (coefficients): {a.shape}")
+print(f"Shape of tau (delays):     {tau.shape}")
 
-# Aplicar mudanças Doppler
-paths.apply_doppler(sampling_frequency=subcarrier_spacing, # Definir para 15 e 3 Hz
-                    num_time_steps=14, # Número de símbolos OFDM
-                    tx_velocities=[3.,0,0], # Podemos definir velocidades de tx adicionais
-                    rx_velocities=[0,7.,0]) # Ou velocidades rx
+# -----------------------------------------------------------
+# Cell 10: Simulate time evolution with Doppler shifts
+# -----------------------------------------------------------
+# In Sionna 2.0, Doppler shifts are computed from device velocities.
+# Set velocity vectors [vx, vy, vz] in m/s on TX and/or RX,
+# then request multiple time steps in cir().
 
-print("Shape of `a` after applying Doppler shifts: ", paths.a.shape)
+# OFDM parameters (5G NR defaults)
+subcarrier_spacing = 15e3  # 15 kHz subcarrier spacing
+fft_size = 48              # Number of subcarriers
+num_ofdm_symbols = 14      # Number of OFDM symbols per slot
 
-a, tau = paths.cir()
-print("Shape of tau: ", tau.shape)
+# Set device velocities to model mobility
+tx.velocity = [3.0, 0.0, 0.0]  # TX moving at 3 m/s along x-axis
+rx.velocity = [0.0, 7.0, 0.0]  # RX moving at 7 m/s along y-axis
 
-#resposta ao impulso do canal para os caminhos de entrada da simulação acima.
+# Re-run ray tracing so Doppler shifts are computed from the new velocities
+paths = path_solver(
+    scene,
+    max_depth=5,
+    samples_per_src=int(1e6),
+    synthetic_array=True,
+)
 
-t = tau[0,0,0,:]/1e-9 #Escalar para ns
-a_abs = np.abs(a)[0,0,0,0,0,:,0]
+# Extract CIR with time evolution (Doppler)
+# sampling_frequency: rate at which time-domain samples are taken
+# num_time_steps: how many OFDM symbols to simulate
+a, tau = paths.cir(
+    sampling_frequency=subcarrier_spacing,  # 15 kHz
+    num_time_steps=num_ofdm_symbols,        # 14 OFDM symbols
+    out_type="numpy"
+)
+
+print(f"Shape of a (with Doppler): {a.shape}  — last dim is num_time_steps={num_ofdm_symbols}")
+print(f"Shape of tau:              {tau.shape}")
+
+# -----------------------------------------------------------
+# Cell 11: Plot the Channel Impulse Response
+# -----------------------------------------------------------
+# Visualize the magnitude of each path coefficient vs. its delay.
+# This shows the multipath profile of the channel.
+
+# Extract delays and magnitudes for the first TX-RX antenna pair, first time step.
+# tau shape: [num_rx, num_tx, num_paths] (synthetic_array=True)
+# a shape:   [num_rx, num_rx_ant, num_tx, num_tx_ant, num_paths, num_time_steps]
+t_ns = tau[0, 0, :] / 1e-9         # Convert delay from seconds to nanoseconds
+a_abs = np.abs(a)[0, 0, 0, 0, :, 0]  # Magnitude at time step 0
 a_max = np.max(a_abs)
-# Adicione uma entrada fictícia no início/fim para uma figura melhor
-t = np.concatenate([(0.,), t, (np.max(t)*1.1,)])
-a_abs = np.concatenate([(np.nan,), a_abs, (np.nan,)])
 
-# plotar o CIR
-plt.figure()
-plt.title("Realização de resposta ao impulso do canal")
+# Add dummy entries at edges for a cleaner stem plot
+t_plot = np.concatenate([(0.0,), t_ns, (np.max(t_ns) * 1.1,)])
+a_plot = np.concatenate([(np.nan,), a_abs, (np.nan,)])
 
-plt.stem(t, a_abs)
-plt.xlim([0, np.max(t)])
-plt.ylim([-2e-6, a_max*1.1])
+plt.figure(figsize=(8, 4))
+plt.title("Channel Impulse Response (CIR)")
+plt.stem(t_plot, a_plot)
+plt.xlim([0, np.max(t_plot)])
+plt.ylim([-2e-6, a_max * 1.1])
 plt.xlabel(r"$\tau$ [ns]")
-plt.ylabel(r"$|a|$");
+plt.ylabel(r"$|a|$")
+plt.tight_layout()
+plt.show()
 
-# Desativa a normalização de atrasos
-paths.normalize_delays = False
+# -----------------------------------------------------------
+# Cell 12: Delay normalization
+# -----------------------------------------------------------
+# By default, cir() normalizes delays so the earliest path arrives
+# at tau=0. This removes the common propagation delay and is useful
+# for baseband simulation. Disabling normalization preserves the
+# absolute propagation delay (distance / speed_of_light).
 
-# Obtenha apenas o caminho LoS
-_, tau = paths.cir(los=True, reflection=False)
-print("Delay of first path without normalization: ", np.squeeze(tau))
+# Without normalization: absolute propagation delays
+_, tau_abs = paths.cir(normalize_delays=False, out_type="numpy")
+print("Delay of LoS path (absolute): ", np.min(tau_abs), "s")
 
-paths.normalize_delays = True
-_, tau = paths.cir(los=True, reflection=False)
-print("Delay of first path with normalization: ", np.squeeze(tau))
+# With normalization (default): earliest path has tau=0
+_, tau_norm = paths.cir(normalize_delays=True, out_type="numpy")
+print("Delay of LoS path (normalized):", np.min(tau_norm), "s")
 
-
-# Calcular frequências de subportadoras e centralizar em torno da frequência da portadora
+# -----------------------------------------------------------
+# Cell 13: Compute OFDM channel frequency response
+# -----------------------------------------------------------
+# Generate subcarrier frequency offsets centered around DC.
+# These are offsets from the carrier frequency, not absolute frequencies.
 frequencies = subcarrier_frequencies(fft_size, subcarrier_spacing)
 
-# Calcule a resposta de frequência do canal em frequências.
-h_freq = cir_to_ofdm_channel(frequencies,
-                             a,
-                             tau,
-                             normalize=True) # Não normalizado inclui perda de caminho
+# Use Paths.cfr() — computes the frequency response directly
+# from the ray tracing results (stays in Dr.Jit / converts to chosen type).
+# normalize=True ensures unit average channel energy.
+h_freq_np = paths.cfr(
+    frequencies,
+    sampling_frequency=subcarrier_spacing,
+    num_time_steps=num_ofdm_symbols,
+    normalize=True,
+    out_type="numpy"
+)
 
-# Verifique se a potência do canal está normalizada
-h_avg_power = tf.reduce_mean(tf.abs(h_freq)**2).numpy()
+# h_freq shape: [num_rx, num_rx_ant, num_tx, num_tx_ant, num_ofdm_symbols, fft_size]
+print(f"Shape of h_freq: {h_freq_np.shape}")
 
-print("Shape of h_freq: ", h_freq.shape)
-print("Average power h_freq: ", h_avg_power) # O canal está normalizado
+# Verify channel power is normalized (should be close to 1.0)
+h_avg_power = np.mean(np.abs(h_freq_np)**2)
+print(f"Average channel power: {h_avg_power:.4f}  (should be ~1.0)")
 
-# Espaço reservado para sinal tx de forma
-# [tamanho do lote, num_tx, num_tx_ant, num_ofdm_symbols, fft_size]
-x = tf.zeros([h_freq.shape.as_list()[i] for i in [0,3,4,5,6]], tf.complex64)
+# -----------------------------------------------------------
+# Cell 14: Apply the OFDM channel to a transmitted signal
+# -----------------------------------------------------------
+# ApplyOFDMChannel multiplies the TX signal by the channel matrix
+# and optionally adds Additive White Gaussian Noise (AWGN).
+#
+# Input shapes (PyTorch tensors):
+#   x:      [batch, num_tx, num_tx_ant, num_ofdm_symbols, fft_size]  (TX signal)
+#   h_freq: [batch, num_rx, num_rx_ant, num_tx, num_tx_ant, num_ofdm_symbols, fft_size]
+#   no:     noise variance (scalar or per-element)
 
-no = 0.1 # variação de ruído
+# Convert h_freq to a PyTorch tensor and add a batch dimension
+h_freq_torch = torch.tensor(h_freq_np, dtype=torch.complex64).unsqueeze(0)
 
-# Camada de canal inicial
-channel = ApplyOFDMChannel(add_awgn=True)
+# Create a zero-valued placeholder TX signal with matching dimensions
+# Shape: [batch=1, num_tx, num_tx_ant, num_ofdm_symbols, fft_size]
+batch_size_ch = h_freq_torch.shape[0]
+num_tx_ch = h_freq_torch.shape[3]
+num_tx_ant_ch = h_freq_torch.shape[4]
+num_ofdm_ch = h_freq_torch.shape[5]
+fft_size_ch = h_freq_torch.shape[6]
 
-# Aplicar canal
-y = channel([x, h_freq, no])
+x = torch.zeros(batch_size_ch, num_tx_ch, num_tx_ant_ch, num_ofdm_ch, fft_size_ch,
+                dtype=torch.complex64)
 
-# [tamanho do lote, num_rx, num_rx_ant, num_ofdm_symbols, fft_size]
-print(y.shape)
+no = 0.1  # Noise variance
 
-# Inicialização push_transmitter
+# Instantiate and apply the OFDM channel
+channel = ApplyOFDMChannel()
+y = channel(x, h_freq_torch, no)
+
+# Output shape: [batch, num_rx, num_rx_ant, num_ofdm_symbols, fft_size]
+print(f"RX signal shape: {y.shape}")
+
+# -----------------------------------------------------------
+# Cell 15: Set up 5G NR PUSCH transmitter and receiver
+# -----------------------------------------------------------
+# PUSCHConfig defines the 5G NR PUSCH physical layer parameters:
+#   - Modulation and coding scheme (MCS)
+#   - Number of resource blocks, layers, symbols, etc.
 pusch_config = PUSCHConfig()
 
-#  Instancie um PUSCHTransmitter do PUSCHConfig
+# PUSCHTransmitter implements the full TX chain:
+#   TB generation → CRC → LDPC encoding → rate matching → modulation → layer mapping → precoding
 pusch_transmitter = PUSCHTransmitter(pusch_config)
 
-# Crie um PUSCHReceiver usando o PUSCHTransmitter
+# PUSCHReceiver implements the full RX chain:
+#   Channel estimation → equalization → demapping → LDPC decoding → CRC check
 pusch_receiver = PUSCHReceiver(pusch_transmitter)
 
-# Simular transmissões
-batch_size = 100 # h_freq é transmitido, ou seja, o mesmo CIR para todas as amostras, mas diferentes realizações de AWGN
-ebno_db = 2. # SNR em dB
+print(f"Modulation order: {pusch_config.tb.num_bits_per_symbol.item()} bits/symbol")
+print(f"Code rate: {pusch_config.tb.target_coderate.item():.3f}")
+print(f"Number of subcarriers: {pusch_config.num_subcarriers}")
+print(f"Number of OFDM symbols: {pusch_config.symbol_allocation[1]}")
 
-no = ebnodb2no(ebno_db,
-               pusch_transmitter._num_bits_per_symbol,
-               pusch_transmitter._target_coderate,
-               pusch_transmitter.resource_grid)
+# -----------------------------------------------------------
+# Cell 16: Run end-to-end BER simulation
+# -----------------------------------------------------------
+# We transmit random data through the ray-traced channel and measure BER.
 
-x, b = pusch_transmitter(batch_size) # Gerar sinal de transmissão e bits de informação
+batch_size = 100   # Number of independent noise realizations
+ebno_db = 2.0      # Signal-to-noise ratio in dB (Eb/N0)
 
-y = channel([x, h_freq, no]) # Simular saída do canal
+# Convert Eb/N0 to noise variance.
+# This accounts for modulation order, code rate, and resource grid overhead.
+no = ebnodb2no(
+    ebno_db,
+    pusch_transmitter._num_bits_per_symbol,
+    pusch_transmitter._target_coderate,
+    pusch_transmitter.resource_grid
+)
 
-b_hat = pusch_receiver([y, no]) # Recupere os bits de informação
+# Generate transmitted signal and information bits
+x, b = pusch_transmitter(batch_size)
 
-# Calcular BER
-print(f"BER: {compute_ber(b, b_hat).numpy():.5f}")
+# We need to create a matching channel frequency response for the PUSCH resource grid.
+# The PUSCH uses its own resource grid dimensions, so we recompute cfr
+# with the correct subcarrier frequencies.
+pusch_fft_size = pusch_config.num_subcarriers
+pusch_num_ofdm = pusch_config.symbol_allocation[1]
+pusch_scs = subcarrier_spacing
 
+pusch_freqs = subcarrier_frequencies(pusch_fft_size, pusch_scs)
+h_pusch = paths.cfr(
+    pusch_freqs,
+    sampling_frequency=pusch_scs,
+    num_time_steps=pusch_num_ofdm,
+    normalize=True,
+    out_type="torch"
+)
 
-max_depths = 10 # avaliar o desempenho em até 10 reflexões
-depths = range(1,max_depths+1)
-ts = []
-pl_avg = []
+# Add batch dimension and expand to match batch_size
+# h_pusch shape: [num_rx, num_rx_ant, num_tx, num_tx_ant, num_ofdm, fft_size]
+h_pusch = h_pusch.unsqueeze(0).expand(batch_size, -1, -1, -1, -1, -1, -1)
+
+# Apply channel
+channel = ApplyOFDMChannel()
+y = channel(x, h_pusch.to(torch.complex64), no)
+
+# Recover information bits
+b_hat = pusch_receiver(y, no)
+
+# Compute and display BER
+ber = compute_ber(b, b_hat)
+print(f"BER at Eb/N0 = {ebno_db} dB: {ber.item():.5f}")
+
+# -----------------------------------------------------------
+# Cell 17: Benchmark ray tracing runtime vs. max_depth
+# -----------------------------------------------------------
+# Reset device velocities to zero for a clean benchmark
+tx.velocity = [0.0, 0.0, 0.0]
+rx.velocity = [0.0, 0.0, 0.0]
+
+max_depths = 10  # Test reflection depths from 1 to 10
+depths = range(1, max_depths + 1)
+runtimes = []
+
 for d in depths:
-    # salvar horário de início
-    t = time.time()
-    # execute o traçador de raio
-    paths = scene.compute_paths(max_depth=d)
-    # meça o intervalo de tempo necessário
-    ts.append(time.time()-t)
+    t_start = time.time()
+    # Run ray tracing with increasing max_depth
+    _ = path_solver(scene, max_depth=d)
+    elapsed = time.time() - t_start
+    runtimes.append(elapsed)
+    print(f"  max_depth={d:2d} -> {elapsed:.3f} s")
 
-
-# plotar resultados
-plt.figure()
-plt.plot(depths, ts, color="b");
-plt.xlabel("Max. depth")
-plt.ylabel("Runtime (s)", color="b")
-plt.grid(which="both")
-plt.xlim([1, max_depths]);
+# Plot the runtime vs. depth curve
+plt.figure(figsize=(8, 4))
+plt.plot(list(depths), runtimes, color="b", marker="o")
+plt.xlabel("Max. depth (number of bounces)")
+plt.ylabel("Runtime (s)")
+plt.title("Ray Tracing Runtime vs. Reflection Depth")
+plt.grid(True, which="both")
+plt.xlim([1, max_depths])
+plt.tight_layout()
+plt.show()
